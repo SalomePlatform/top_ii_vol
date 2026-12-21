@@ -17,10 +17,10 @@ all-local: topIIvol_DistMesher
 
 CXX = $(MPICXX)
 bin_PROGRAMS               = topIIvol_DistMesher
-topIIvol_DistMesher_SOURCES = topIIvol_DistMesher.cpp
+topIIvol_DistMesher_SOURCES = topIIvol_DistMesher.cpp ../lib/TopiiVolArcaneMesh.hpp
 
 
-topIIvol_DistMesher.o: topIIvol_DistMesher.cpp ./../lib/TopiiVolPartAlgo1D2D3D.hpp ./../lib/TopiiVolMeshAlgo1D2D3D.hpp ./../lib/LogoTopiiVolCpp.hpp
+topIIvol_DistMesher.o: topIIvol_DistMesher.cpp ../lib/TopiiVolArcaneMesh.hpp ./../lib/TopiiVolPartAlgo1D2D3D.hpp ./../lib/TopiiVolMeshAlgo1D2D3D.hpp ./../lib/LogoTopiiVolCpp.hpp
 	$(MPICXX) -c topIIvol_DistMesher.cpp -std=c++11
 
 #top-ii-vol-DistMesher: top-ii-vol-MPImesher.o

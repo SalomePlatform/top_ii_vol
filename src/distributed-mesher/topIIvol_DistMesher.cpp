@@ -23,8 +23,17 @@
 #include <fstream>
 #include <string>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 #include <iomanip>
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cmath>
+#include <vector>
 #include <mpi.h>
+
+#include "../lib/TopiiVolArcaneMesh.hpp"
 
 using namespace std;
 
@@ -96,6 +105,7 @@ int main(int argc, char **argv)
     int NpY = 1;
     int NpZ = 1;
 
+    const char* output_path = nullptr;
     bool userpartitioning = false;       
 
 //-----------------------------------------------------------------------------------//
@@ -131,10 +141,13 @@ int main(int argc, char **argv)
             }                                                
 
             if(!strcmp(argv[i], "--depth"))
-                zmax = atol(argv[i+1]);
+                zmax = std::strtod(argv[i+1], nullptr);
 
             if(!strcmp(argv[i], "--in"))
                 *inputfile = argv[i+1];
+
+            if(!strcmp(argv[i], "--out"))
+                output_path = argv[i+1];
 
             if(!strcmp(argv[i], "--format"))
                 *meshtype = argv[i+1];
@@ -161,6 +174,35 @@ int main(int argc, char **argv)
       }
     }   
     
+    if (*meshtype == "arcane" || *meshtype == "msh4" || *meshtype == "msh41")
+    {
+        string mesh_path;
+        if (*meshtype == "arcane")
+        {
+            char rank_file[32];
+            std::snprintf(rank_file, sizeof(rank_file), "CPU%05d.msh", mpirank);
+            mesh_path = string(output_path ? output_path : ".") + "/" + rank_file;
+        }
+        else
+        {
+            mesh_path = string(output_path ? output_path : outputfile->c_str()) +
+                        "_" + std::to_string(mpirank) + ".msh";
+        }
+        try
+        {
+            topiivol::writeArcaneMesh(*inputfile, mesh_path,
+                                    {{pntx, pnty, pntz}}, {{NpX, NpY, NpZ}}, zmax, mpirank, mpisize);
+        }
+        catch (const std::exception& e)
+        {
+            cerr << "Rank " << mpirank << ": " << e.what() << endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+            return 1;
+        }
+        MPI_Finalize();
+        return 0;
+    }
+
 //-----------------------------------------------------------------------------------//
 //---- Time variable -----
 //-----------------------------------------------------------------------------------//
@@ -186,18 +228,8 @@ int main(int argc, char **argv)
     *time_log = string( *time_log+"\tPoint cloud partitioning : "
                         +std::to_string(t_phase)+" s\n"           );
 
-//-----------------------------------------------------------------------------------//
-//---- Comandline Parameters -----
-//-----------------------------------------------------------------------------------//
-
-    for(int i=0; i<argc-1; i++)
-        {
-
-            string argvdummy = argv[i];
-
-            if(!strcmp(argv[i], "--out"))
-                *outputfile  = argv[i+1];
-        }
+    if (output_path)
+        *outputfile = output_path;
 
     MPI_Barrier(MPI_COMM_WORLD);
 

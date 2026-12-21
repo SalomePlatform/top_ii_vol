@@ -224,7 +224,7 @@ int main(int argc, char *argv[])
 
             if(filePoints != pntx*pnty*3 )
             	{
-            		cout<<"ERROR! Something is not right \n" 
+            		cout<<"! Something is not right \n" 
             		    << filePoints*3 << " Vertices read \n"
             		    << pntx*pnty    << " Vertices expected \n";
 
