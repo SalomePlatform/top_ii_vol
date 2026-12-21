@@ -268,7 +268,14 @@ mpirun -n 3 topIIvol_DistMesher  --zpoints 50 --xpoints 32 --ypoints 29 \
 --depth -1000 --partition_x 1 --partition_y 1 --partition_z 3 \
 --out top-ii-vol-mesh  --in ./../etc/DEM_160m.xyz
 ```
-
+> ##### Arcane usable meshes with topIIvol_DistMesher 
+> Use `--format arcane` to export MSH 4.1 partitions for ArcaneFEM. In this mode `--out` specifies an existing directory and defaults to the current directory. Each rank writes its own `CPU%05d.msh` file. The `msh4` and `msh41` formats write the same mesh data using the existing `<output-prefix>_<rank>.msh` filenames.
+>```bash
+>mkdir -p arcane-mesh
+>mpirun -n 2 topIIvol_DistMesher --xpoints 5 --ypoints 6 --zpoints 4 \
+>  --depth -2 --partition_x 2 --partition_y 1 --partition_z 1 \
+>  --format arcane --in data/data5x6.xyz --out arcane-mesh
+>```
 
 *Command-line option definitions*
 
