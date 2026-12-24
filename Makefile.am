@@ -1,5 +1,5 @@
 SUBDIRS = src 
-EXTRA_DIST = Readme.md Changlog.md Todo.md
+EXTRA_DIST = Readme.md Changlog.md Todo.md test/check-msh.sh test/check-msh.awk
 
 AUTOMAKE_LIST=autom4te.cache \
 config.h \
