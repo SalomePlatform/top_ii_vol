@@ -30,6 +30,7 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <vector>
 #include <mpi.h>
 
@@ -107,14 +108,30 @@ int main(int argc, char **argv)
 
     const char* output_path = nullptr;
     bool userpartitioning = false;       
+    bool has_double_couple = false;
+    double center[3];
 
 //-----------------------------------------------------------------------------------//
 //---- Comandline Parameters -----
 //-----------------------------------------------------------------------------------//
 
-    for(int i=0; i<argc-1; i++)
+    for(int i=1; i<argc; i++)
         {
-            string argvdummy = argv[i];
+            if (!strcmp(argv[i], "--double-couple"))
+            {
+                if (!topiivol::readDoubleCoupleCenter(argc, argv, i, center))
+                {
+                    if (mpirank == 0)
+                        cerr << "--double-couple requires three finite coordinates: X Y Z\n";
+                    MPI_Finalize();
+                    return 1;
+                }
+                has_double_couple = true;
+                i += 3;
+                continue;
+            }
+            if (i + 1 == argc)
+                break;
 
             if(!strcmp(argv[i], "--xpoints"))
                 pntx = atoi(argv[i+1]);
@@ -154,6 +171,15 @@ int main(int argc, char **argv)
                 
         }
 
+    const bool uses_arcane_writer = *meshtype == "arcane" || *meshtype == "msh4" || *meshtype == "msh41";
+    if (has_double_couple && !uses_arcane_writer)
+    {
+        if (mpirank == 0)
+            cerr << "--double-couple requires --format arcane, msh4 or msh41\n";
+        MPI_Finalize();
+        return 1;
+    }
+
 //-----------------------------------------------------------------------------------//
 //---- Automatic partitioning for no userpartioning -----
 //-----------------------------------------------------------------------------------//
@@ -174,24 +200,47 @@ int main(int argc, char **argv)
       }
     }   
     
-    if (*meshtype == "arcane" || *meshtype == "msh4" || *meshtype == "msh41")
+    if (uses_arcane_writer)
     {
+        double started = MPI_Wtime();
+        const char* output = output_path ? output_path :
+                             (*meshtype == "arcane" ? "." : outputfile->c_str());
         string mesh_path;
         if (*meshtype == "arcane")
         {
             char rank_file[32];
             std::snprintf(rank_file, sizeof(rank_file), "CPU%05d.msh", mpirank);
-            mesh_path = string(output_path ? output_path : ".") + "/" + rank_file;
+            mesh_path = string(output) + "/" + rank_file;
         }
         else
         {
-            mesh_path = string(output_path ? output_path : outputfile->c_str()) +
-                        "_" + std::to_string(mpirank) + ".msh";
+            mesh_path = string(output) + "_" + std::to_string(mpirank) + ".msh";
+        }
+        if (mpirank == 0)
+        {
+            cout << " *============================================================*\n"
+                 << "   Mesh format    :: " << *meshtype << " (Gmsh 4.1)\n"
+                 << "   Grid points    :: " << pntx << " x " << pnty << " x " << pntz << '\n'
+                 << "   MPI partitions :: " << NpX << " x " << NpY << " x " << NpZ << '\n'
+                 << "   Z depth        :: " << zmax << '\n'
+                 << "   Input file     :: " << *inputfile << '\n'
+                 << "   Output files   :: " << output
+                 << (*meshtype == "arcane" ? "/CPU%05d.msh" : "_<rank>.msh") << '\n'
+                 << " *============================================================*" << endl;
         }
         try
         {
-            topiivol::writeArcaneMesh(*inputfile, mesh_path,
-                                    {{pntx, pnty, pntz}}, {{NpX, NpY, NpZ}}, zmax, mpirank, mpisize);
+            bool written = topiivol::writeArcaneMesh(*inputfile, mesh_path,
+                            {{pntx, pnty, pntz}}, {{NpX, NpY, NpZ}}, zmax, mpirank, mpisize,
+                            has_double_couple ? center : NULL);
+            if (written)
+            {
+                MPI_Barrier(MPI_COMM_WORLD);
+                if (mpirank == 0)
+                    cout << "   Mesh generation finished in " << MPI_Wtime() - started << " s" << endl;
+            }
+            MPI_Finalize();
+            return written ? 0 : 1;
         }
         catch (const std::exception& e)
         {
@@ -199,8 +248,6 @@ int main(int argc, char **argv)
             MPI_Abort(MPI_COMM_WORLD, 1);
             return 1;
         }
-        MPI_Finalize();
-        return 0;
     }
 
 //-----------------------------------------------------------------------------------//

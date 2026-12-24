@@ -18,6 +18,8 @@
 
 *******************************************************************************/
 
+#include "TopiiVolDoubleCouple.hpp"
+
 namespace topiivol
 {
 using namespace std;
@@ -65,6 +67,26 @@ inline double heightAt(double top, double depth, int layer, int layers)
     return layer == layers - 1 ? depth : top + (depth - top) * (double(layer) / (layers - 1));
 }
 
+inline bool arcaneNodeCoordinates(const array<int, 3>& points, const array<CellRange, 3>& range,
+                                  const vector<array<double, 3>>& surface, double depth,
+                                  long long node, double xyz[3])
+{
+    long long column = (node - 1) / points[2];
+    int x = column % points[0];
+    int y = column / points[0];
+    int z = (node - 1) % points[2];
+    if (x < range[0].begin || x > range[0].end || y < range[1].begin || y > range[1].end ||
+        z < range[2].begin || z > range[2].end)
+        return false;
+
+    size_t i = static_cast<size_t>(y - range[1].begin) * (range[0].end - range[0].begin + 1) +
+               (x - range[0].begin);
+    xyz[0] = surface[i][0];
+    xyz[1] = surface[i][1];
+    xyz[2] = heightAt(surface[i][2], depth, z, points[2]);
+    return true;
+}
+
 inline void writeEntity(ofstream& mesh, const array<double, 3>& lower, const array<double, 3>& upper,
                         int tag, int physical_tag)
 {
@@ -81,9 +103,9 @@ inline void writeTriangle(ofstream& mesh, long long tag, long long a, long long 
 //---- Writing the partition in MSH 4.1 format -----
 //-----------------------------------------------------------------------------------//
 
-inline void writeArcaneMesh(const string& input, const string& path,
+inline bool writeArcaneMesh(const string& input, const string& path,
                            const array<int, 3>& points, const array<int, 3>& partitions,
-                           double depth, int rank, int size)
+                           double depth, int rank, int size, const double* center)
 {
     //-----------------------------------------------------------------------------------//
     //---- Checking grid and partition dimensions -----
@@ -123,6 +145,8 @@ inline void writeArcaneMesh(const string& input, const string& path,
     //---- Reading the point cloud -----
     //-----------------------------------------------------------------------------------//
 
+    if (rank == 0)
+        cout << "   Reading and partitioning the point cloud..." << endl;
     ifstream cloud(input);
     if (!cloud)
         arcaneMeshError(rank, "Cannot open point cloud " + input);
@@ -170,6 +194,124 @@ inline void writeArcaneMesh(const string& input, const string& path,
     const bool reverse_winding = area < 0;
 
     //-----------------------------------------------------------------------------------//
+    //---- Finding double-couple vertices -----
+    //-----------------------------------------------------------------------------------//
+
+    DoubleCouplePoint dc_points[dc_count] = {};
+    const int group_count = center ? dc_count : 0;
+    int point_count = 0;
+    double point_coordinates[3 * dc_count];
+
+    if (center)
+    {
+        if (rank == 0)
+        {
+            std::printf("   Searching for double-couple vertices at (%.15g, %.15g, %.15g)\n",
+                        center[0], center[1], center[2]);
+            std::fflush(stdout);
+        }
+        DoubleCouplePoint nearest = {};
+        int inside = 0;
+        std::size_t column = 0;
+        for (int y = range[1].begin; y <= range[1].end; ++y)
+        {
+            for (int x = range[0].begin; x <= range[0].end; ++x, ++column)
+            {
+                const double* surface_point = local_surface[column].data();
+                double xyz[3] = {surface_point[0], surface_point[1], surface_point[2]};
+                if (!inside && x < range[0].end && y < range[1].end)
+                {
+                    size_t next_row = column + cells[0] + 1;
+                    inside = insideTerrainCell(center, depth, surface_point, local_surface[column + 1].data(),
+                                               local_surface[next_row].data(), local_surface[next_row + 1].data());
+                }
+                for (int z = range[2].begin; z <= range[2].end; ++z)
+                {
+                    xyz[2] = heightAt(surface_point[2], depth, z, points[2]);
+                    long long node = nodeTag(points, x, y, z);
+                    findDoubleCouplePoints(dc_points, center, xyz, node);
+                    if (x > 0 && x < points[0] - 1 && z > 0 && z < points[2] - 1)
+                        nearestHypocenter(nearest, center, xyz, node);
+                }
+            }
+        }
+
+        // Resolve equal distances by the smallest global node tag.
+        double distances[dc_count];
+        for (int i = 0; i < dc_count; ++i)
+            distances[i] = dc_points[i].node ? dc_points[i].distance : HUGE_VAL;
+        MPI_Allreduce(MPI_IN_PLACE, distances, dc_count, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+
+        long long nodes[dc_count];
+        for (int i = 0; i < dc_count; ++i)
+            nodes[i] = dc_points[i].node && dc_points[i].distance == distances[i] ? dc_points[i].node : LLONG_MAX;
+        MPI_Allreduce(MPI_IN_PLACE, nodes, dc_count, MPI_LONG_LONG_INT, MPI_MIN, MPI_COMM_WORLD);
+
+        for (int i = 0; i < dc_count; ++i)
+            if (nodes[i] == LLONG_MAX)
+                nodes[i] = 0;
+        long long hypocenter = 0;
+        double snapped[3] = {-HUGE_VAL, -HUGE_VAL, -HUGE_VAL};
+        if (missingDoubleCouplePoints(nodes))
+        {
+            MPI_Allreduce(MPI_IN_PLACE, &inside, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            if (!inside)
+            {
+                if (rank == 0)
+                    cerr << "Double-couple center is outside the mesh volume\n";
+                return false;
+            }
+
+            double distance = nearest.node ? nearest.distance : HUGE_VAL;
+            MPI_Allreduce(MPI_IN_PLACE, &distance, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+            hypocenter = nearest.node && nearest.distance == distance ? nearest.node : LLONG_MAX;
+            MPI_Allreduce(MPI_IN_PLACE, &hypocenter, 1, MPI_LONG_LONG_INT, MPI_MIN, MPI_COMM_WORLD);
+            if (hypocenter == LLONG_MAX)
+            {
+                if (rank == 0)
+                    cerr << "No mesh vertex has neighbors on both sides in X and Z\n";
+                return false;
+            }
+
+            arcaneNodeCoordinates(points, range, local_surface, depth, hypocenter, snapped);
+            MPI_Allreduce(MPI_IN_PLACE, snapped, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            hypocenterNeighbors(hypocenter, points[2], along_x[0] > origin[0], true, nodes);
+            for (int i = 0; i < dc_count; ++i)
+                dc_points[i].node = arcaneNodeCoordinates(points, range, local_surface, depth, nodes[i],
+                                                          dc_points[i].xyz) ? nodes[i] : 0;
+        }
+
+        for (int i = 0; i < dc_count; ++i)
+        {
+            if (dc_points[i].node == nodes[i])
+                ++point_count;
+            else
+                dc_points[i].node = 0;
+
+            for (int j = 0; j < 3; ++j)
+                point_coordinates[3 * i + j] = dc_points[i].node ? dc_points[i].xyz[j] : -HUGE_VAL;
+        }
+        MPI_Allreduce(MPI_IN_PLACE, point_coordinates, 3 * dc_count, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if (hypocenter && !validHypocenterNeighbors(snapped, point_coordinates[2], point_coordinates[5],
+                                                    point_coordinates[6], point_coordinates[9]))
+        {
+            if (rank == 0)
+                cerr << "The snapped hypocenter has no grid neighbors on both sides in X and Z\n";
+            return false;
+        }
+        if (rank == 0)
+        {
+            if (hypocenter)
+                printHypocenter(hypocenter, snapped);
+            for (int i = 0; i < dc_count; ++i)
+                std::printf("   %-7s :: node %lld at (%.15g, %.15g, %.15g)\n",
+                            dc_names[i], nodes[i], point_coordinates[3 * i],
+                            point_coordinates[3 * i + 1], point_coordinates[3 * i + 2]);
+            std::fflush(stdout);
+        }
+    }
+
+    //-----------------------------------------------------------------------------------//
     //---- Counting elements and numbering boundary triangles -----
     //-----------------------------------------------------------------------------------//
 
@@ -198,22 +340,39 @@ inline void writeArcaneMesh(const string& input, const string& path,
     if (rank == 0)
         triangle_offset = 0;
     const long long first_triangle = global_tetrahedra + triangle_offset + 1;
+    long long first_point = 0;
+    if (center)
+    {
+        long long global_triangles;
+        MPI_Allreduce(&triangle_count, &global_triangles, 1, MPI_LONG_LONG_INT, MPI_SUM, MPI_COMM_WORLD);
+        first_point = global_tetrahedra + global_triangles + 1;
+    }
 
     //-----------------------------------------------------------------------------------//
     //---- Header for msh4.1 -----
     //-----------------------------------------------------------------------------------//
 
+    if (rank == 0)
+        cout << "   Writing mesh partitions..." << endl;
     ofstream mesh(path);
     if (!mesh)
         arcaneMeshError(rank, "Cannot open mesh output " + path);
     // Write enough digits to read back the same double-precision coordinates.
     mesh << setprecision(17);
     mesh << "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n";
-    mesh << "$PhysicalNames\n7\n";
+    mesh << "$PhysicalNames\n" << 7 + group_count << '\n';
+    for (int i = 0; i < group_count; ++i)
+        mesh << "0 " << dc_first_tag + i << " \"" << dc_names[i] << "\"\n";
     for (size_t i = 0; i < surfaces.size(); ++i)
         mesh << "2 " << i + 1 << " \"" << surfaces[i].name << "\"\n";
     mesh << "3 7 \"volume\"\n$EndPhysicalNames\n";
-    mesh << "$Entities\n0 0 6 1\n";
+    mesh << "$Entities\n" << group_count << " 0 6 1\n";
+    for (int i = 0; i < group_count; ++i)
+    {
+        const int tag = dc_first_tag + i;
+        const double* point = point_coordinates + 3 * i;
+        mesh << tag << ' ' << point[0] << ' ' << point[1] << ' ' << point[2] << " 1 " << tag << '\n';
+    }
     for (int i = 1; i <= 6; ++i)
         writeEntity(mesh, lower, upper, i, i);
     writeEntity(mesh, lower, upper, 1, 7);
@@ -224,16 +383,42 @@ inline void writeArcaneMesh(const string& input, const string& path,
     //-----------------------------------------------------------------------------------//
 
     const long long node_count = static_cast<long long>(cells[0] + 1) * (cells[1] + 1) * (cells[2] + 1);
-    mesh << "$Nodes\n1 " << node_count << ' '
+    mesh << "$Nodes\n" << 1 + group_count << ' ' << node_count << ' '
          << nodeTag(points, range[0].begin, range[1].begin, range[2].begin) << ' '
-         << nodeTag(points, range[0].end, range[1].end, range[2].end) << "\n3 1 0 " << node_count << '\n';
+         << nodeTag(points, range[0].end, range[1].end, range[2].end) << '\n';
+    for (int i = 0; i < group_count; ++i)
+    {
+        const int tag = dc_first_tag + i;
+        if (dc_points[i].node == 0)
+        {
+            // Arcane also creates named groups from node blocks, including empty groups.
+            mesh << "0 " << tag << " 0 0\n";
+            continue;
+        }
+        const double* point = dc_points[i].xyz;
+        mesh << "0 " << tag << " 0 1\n" << dc_points[i].node << '\n'
+             << point[0] << ' ' << point[1] << ' ' << point[2] << '\n';
+    }
+    mesh << "3 1 0 " << node_count - point_count << '\n';
     for (int y = range[1].begin; y <= range[1].end; ++y)
         for (int x = range[0].begin; x <= range[0].end; ++x)
             for (int z = range[2].begin; z <= range[2].end; ++z)
-                mesh << nodeTag(points, x, y, z) << '\n';
-    for (const array<double, 3>& point : local_surface)
-        for (int z = range[2].begin; z <= range[2].end; ++z)
-            mesh << point[0] << ' ' << point[1] << ' ' << heightAt(point[2], depth, z, points[2]) << '\n';
+            {
+                const long long node = nodeTag(points, x, y, z);
+                if (point_count == 0 || !isDoubleCouplePoint(dc_points, node))
+                    mesh << node << '\n';
+            }
+    std::size_t column = 0;
+    for (int y = range[1].begin; y <= range[1].end; ++y)
+        for (int x = range[0].begin; x <= range[0].end; ++x, ++column)
+            for (int z = range[2].begin; z <= range[2].end; ++z)
+            {
+                if (point_count == 0 || !isDoubleCouplePoint(dc_points, nodeTag(points, x, y, z)))
+                {
+                    const double* point = local_surface[column].data();
+                    mesh << point[0] << ' ' << point[1] << ' ' << heightAt(point[2], depth, z, points[2]) << '\n';
+                }
+            }
     mesh << "$EndNodes\n";
 
     //-----------------------------------------------------------------------------------//
@@ -241,9 +426,12 @@ inline void writeArcaneMesh(const string& input, const string& path,
     //-----------------------------------------------------------------------------------//
 
     const long long first_tetra = firstTetraTag(points, range[0].begin, range[1].begin, range[2].begin);
-    const long long last_element = triangle_count > 0 ? first_triangle + triangle_count - 1 :
+    long long last_element = triangle_count > 0 ? first_triangle + triangle_count - 1 :
         firstTetraTag(points, range[0].end - 1, range[1].end - 1, range[2].end - 1) + 5;
-    mesh << "$Elements\n" << surfaces.size() + 1 << ' ' << tetrahedra + triangle_count << ' '
+    for (int i = 0; i < group_count; ++i)
+        if (dc_points[i].node != 0)
+            last_element = first_point + i;
+    mesh << "$Elements\n" << surfaces.size() + 1 + point_count << ' ' << tetrahedra + triangle_count + point_count << ' '
          << first_tetra << ' ' << last_element << '\n';
     long long triangle_tag = first_triangle;
     for (size_t i = 0; i < surfaces.size(); ++i)
@@ -320,9 +508,17 @@ inline void writeArcaneMesh(const string& input, const string& path,
             }
         }
     }
+    for (int i = 0; i < group_count; ++i)
+        if (dc_points[i].node != 0)
+            mesh << "0 " << dc_first_tag + i << " 15 1\n"
+                 << first_point + i << ' ' << dc_points[i].node << '\n';
     mesh << "$EndElements\n";
     mesh.close();
     if (!mesh)
         arcaneMeshError(rank, "Failed writing mesh output " + path);
+    std::printf("   Rank %d wrote %s (%lld nodes, %lld tetrahedra, %lld boundary triangles, %d labeled points)\n",
+                rank, path.c_str(), node_count, tetrahedra, triangle_count, point_count);
+    std::fflush(stdout);
+    return true;
 }
 }
