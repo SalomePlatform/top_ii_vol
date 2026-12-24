@@ -22,6 +22,8 @@
 #include <iostream>
 #include <fstream>
 #include <iomanip>
+#include <limits>
+#include "../lib/TopiiVolDoubleCouple.hpp"
 
 #ifdef MEDCOUPLING
 #include "MEDLoader.hxx"
@@ -39,7 +41,117 @@ using namespace MEDCoupling;
 #endif               
 
 using namespace std;
+using namespace topiivol;
 
+static bool readGmshColumn(FILE* cloud, int row, double xyz[3])
+{
+    if (std::fscanf(cloud, "%lf%lf%lf", &xyz[0], &xyz[1], &xyz[2]) != 3 ||
+        !finiteCoordinate(xyz[0]) || !finiteCoordinate(xyz[1]) || !finiteCoordinate(xyz[2]))
+    {
+        cerr << "Invalid or missing XYZ point at input row " << row << '\n';
+        return false;
+    }
+    return true;
+}
+
+static bool writeGmshNodes(FILE* cloud, FILE* mesh, int columns, int layers, double depth,
+                           bool write_node_tags, const DoubleCouplePoint* point_nodes)
+{
+    int node = 1;
+    for (int i = 0; i < columns; i++)
+    {
+        double xyz[3];
+        if (!readGmshColumn(cloud, i + 1, xyz))
+            return false;
+
+        double delz = (depth - xyz[2]) / (layers - 1);
+        for (int j = 0; j < layers; j++, node++)
+        {
+            if (j != 0)
+                xyz[2] += delz;
+            if (point_nodes && isDoubleCouplePoint(point_nodes, node))
+                continue;
+            if (write_node_tags)
+                std::fprintf(mesh, "%d %lf %lf %lf\n", node, xyz[0], xyz[1], xyz[2]);
+            else
+                std::fprintf(mesh, "%lf %lf %lf\n", xyz[0], xyz[1], xyz[2]);
+        }
+    }
+    return true;
+}
+
+static bool snapDoubleCouple(FILE* cloud, int nx, int ny, int nz, double depth,
+                             const double center[3], DoubleCouplePoint points[dc_count])
+{
+    double (*surface)[3] = new double[nx * ny][3];
+    for (int i = 0; i < nx * ny; i++)
+    {
+        if (!readGmshColumn(cloud, i + 1, surface[i]))
+        {
+            delete[] surface;
+            return false;
+        }
+    }
+
+    bool inside = false;
+    for (int y = 0; y < ny - 1 && !inside; y++)
+        for (int x = 0; x < nx - 1 && !inside; x++)
+        {
+            int i = y * nx + x;
+            inside = insideTerrainCell(center, depth, surface[i], surface[i + 1],
+                                       surface[i + nx], surface[i + nx + 1]);
+        }
+    if (!inside)
+    {
+        cerr << "Double-couple center is outside the mesh volume\n";
+        delete[] surface;
+        return false;
+    }
+
+    DoubleCouplePoint nearest = {};
+    for (int y = 0; y < ny; y++)
+        for (int x = 1; x < nx - 1; x++)
+        {
+            int i = y * nx + x;
+            double xyz[3] = {surface[i][0], surface[i][1], surface[i][2]};
+            double step = (depth - xyz[2]) / (nz - 1);
+            for (int z = 1; z < nz - 1; z++)
+            {
+                xyz[2] += step;
+                nearestHypocenter(nearest, center, xyz, i * nz + z + 1);
+            }
+        }
+    if (!nearest.node)
+    {
+        cerr << "No mesh vertex has neighbors on both sides in X and Z\n";
+        delete[] surface;
+        return false;
+    }
+
+    int column = (nearest.node - 1) / nz;
+    long long nodes[dc_count];
+    hypocenterNeighbors(nearest.node, nz, surface[column - 1][0] < surface[column + 1][0],
+                         surface[column][2] > depth, nodes);
+    for (int i = 0; i < dc_count; i++)
+    {
+        points[i].node = nodes[i];
+        const double* top = surface[(nodes[i] - 1) / nz];
+        double step = (depth - top[2]) / (nz - 1);
+        for (int axis = 0; axis < 3; axis++)
+            points[i].xyz[axis] = top[axis];
+        for (int z = 0; z < (nodes[i] - 1) % nz; z++)
+            points[i].xyz[2] += step;
+    }
+    delete[] surface;
+    if (!validHypocenterNeighbors(nearest.xyz, points[0].xyz[2], points[1].xyz[2],
+                                  points[2].xyz[0], points[3].xyz[0]))
+    {
+        cerr << "The snapped hypocenter has no grid neighbors on both sides in X and Z\n";
+        return false;
+    }
+    printHypocenter(nearest.node, nearest.xyz);
+    return true;
+}
 
 int main(int argc, char *argv[])
 {
@@ -91,15 +203,30 @@ int main(int argc, char *argv[])
     *outputfile = "test.mesh";
 
     string meshtype  = "mesh";
+    bool has_double_couple = false;
+    double center[3];
+    DoubleCouplePoint dc_points[dc_count] = {};
 
 //-----------------------------------------------------------------------------------//
 //---- Commandline Parameters -----
 //-----------------------------------------------------------------------------------//
 
-    for(int i=0; i<argc-1; i++)
+    for(int i=1; i<argc; i++)
         {
-
             string argvdummy  = argv[i];
+            if (argvdummy == "--double-couple")
+            {
+                if (!readDoubleCoupleCenter(argc, argv, i, center))
+                {
+                    cerr << "--double-couple requires three finite coordinates: X Y Z\n";
+                    return 1;
+                }
+                has_double_couple = true;
+                i += 3;
+                continue;
+            }
+            if (i + 1 == argc)
+                break;
             string argvdummy1 = argv[i+1];
 
             if( argvdummy == "--xpoints")
@@ -124,6 +251,19 @@ int main(int argc, char *argv[])
                 zmax= stod(argvdummy1);
         }
 
+    if (has_double_couple && meshtype != "msh" && meshtype != "msh4")
+    {
+        cerr << "--double-couple requires --mesh msh or --mesh msh4\n";
+        return 1;
+    }
+    if (has_double_couple &&
+        (pntx < 2 || pnty < 2 || pntz < 2 || !finiteCoordinate(zmax) ||
+         static_cast<long long>(pntx) * pnty > (std::numeric_limits<int>::max() - dc_count) / 18 / pntz))
+    {
+        cerr << "--double-couple requires valid grid dimensions and a finite depth\n";
+        return 1;
+    }
+
 //-----------------------------------------------------------------------------------//
 //---- I/O Files -----
 //---------------------------------
@@ -131,10 +271,68 @@ int main(int argc, char *argv[])
 // rf   : read from file
 //-----------------------------------------------------------------------------------//
 
-    FILE* rf;
-    rf = std::fopen((*inputfile).c_str(), "r");    
-    
+    FILE* rf = std::fopen(inputfile->c_str(), "r");
+    if (!rf)
+    {
+        cerr << "Cannot open point cloud " << *inputfile << '\n';
+        return 1;
+    }
+
+    if (has_double_couple)
+    {
+        // Search the generated grid before opening the mesh output.
+        int node = 1;
+        for (int i = 0; i < pntx * pnty; i++)
+        {
+            double xyz[3];
+            if (!readGmshColumn(rf, i + 1, xyz))
+            {
+                std::fclose(rf);
+                return 1;
+            }
+
+            double step = (zmax - xyz[2]) / (pntz - 1);
+            for (int j = 0; j < pntz; j++, node++)
+            {
+                if (j != 0)
+                    xyz[2] += step;
+                findDoubleCouplePoints(dc_points, center, xyz, node);
+            }
+        }
+
+        long long nodes[dc_count];
+        for (int i = 0; i < dc_count; i++)
+            nodes[i] = dc_points[i].node;
+        if (missingDoubleCouplePoints(nodes))
+        {
+            if (std::fseek(rf, 0, SEEK_SET) != 0)
+            {
+                cerr << "Cannot rewind point cloud " << *inputfile << '\n';
+                std::fclose(rf);
+                return 1;
+            }
+            if (!snapDoubleCouple(rf, pntx, pnty, pntz, zmax, center, dc_points))
+            {
+                std::fclose(rf);
+                return 1;
+            }
+        }
+        if (std::fseek(rf, 0, SEEK_SET) != 0)
+        {
+            cerr << "Cannot rewind point cloud " << *inputfile << '\n';
+            std::fclose(rf);
+            return 1;
+        }
+    }
+
     FILE* w2f = std::fopen((*outputfile).c_str(), "w");
+    if (!w2f)
+    {
+        cerr << "Cannot open mesh output " << *outputfile << '\n';
+        std::fclose(rf);
+        return 1;
+    }
+    const int point_elements = has_double_couple ? dc_count : 0;
 
 //-----------------------------------------------------------------------------------//
 //---- Message on commandline -----
@@ -224,7 +422,7 @@ int main(int argc, char *argv[])
 
             if(filePoints != pntx*pnty*3 )
             	{
-            		cout<<"ERROR! Something is not right \n" 
+            		cout<<"! Something is not right \n" 
             		    << filePoints*3 << " Vertices read \n"
             		    << pntx*pnty    << " Vertices expected \n";
 
@@ -428,7 +626,9 @@ int main(int argc, char *argv[])
 
             // Physical Names section
             std::fprintf(w2f, "$PhysicalNames\n");
-            std::fprintf(w2f, "7\n");              // number of physical groups
+            std::fprintf(w2f, "%d\n", 7 + point_elements);
+            for (int i = 0; i < point_elements; i++)
+                std::fprintf(w2f, "0 %d \"%s\"\n", dc_first_tag + i, dc_names[i]);
             std::fprintf(w2f, "2 1 \"left\"\n");   // X-min surface (physical tag 1)
             std::fprintf(w2f, "2 2 \"front\"\n");  // Y-min surface (physical tag 2)
             std::fprintf(w2f, "2 3 \"bottom\"\n"); // Z-min surface (physical tag 3)
@@ -441,7 +641,13 @@ int main(int argc, char *argv[])
             // Entities section (required in MSH 4.1)
             std::fprintf(w2f, "$Entities\n");
             // Format: numPointEntities numCurveEntities numSurfaceEntities numVolumeEntities
-            std::fprintf(w2f, "0 0 6 1\n");
+            std::fprintf(w2f, "%d 0 6 1\n", point_elements);
+            for (int i = 0; i < point_elements; ++i)
+            {
+                const int tag = dc_first_tag + i;
+                const double* point = dc_points[i].xyz;
+                std::fprintf(w2f, "%d %lf %lf %lf 1 %d\n", i + 1, point[0], point[1], point[2], tag);
+            }
 
             // Define 6 surfaces (boundary faces)
             // Format: surfaceTag minX minY minZ maxX maxY maxZ numBoundingCurves
@@ -458,48 +664,23 @@ int main(int argc, char *argv[])
 
             std::fprintf(w2f, "$EndEntities\n");
 
-            // Nodes section
-            std::fprintf(w2f, "$Nodes\n");
-            std::fprintf(w2f, "1 %d 1 %d\n", NPnt, NPnt); // numEntityBlocks numNodes minNodeTag maxNodeTag
-            std::fprintf(w2f, "3 1 0 %d\n", NPnt);        // entityDim entityTag parametric numNodesInBlock
-
-            // Node tags
-            for (int i = 1; i <= NPnt; i++)
+            // Classify each labeled vertex on its point entity, using its original node tag.
+            std::fprintf(w2f, "$Nodes\n%d %d 1 %d\n", 1 + point_elements, NPnt, NPnt);
+            for (int i = 0; i < point_elements; ++i)
             {
-                std::fprintf(w2f, "%d\n", i);
+                const double* point = dc_points[i].xyz;
+                std::fprintf(w2f, "0 %d 0 1\n%lld\n%lf %lf %lf\n", i + 1,
+                             dc_points[i].node, point[0], point[1], point[2]);
             }
-
-            int counter1 = 1;
+            std::fprintf(w2f, "3 1 0 %d\n", NPnt - point_elements);
+            for (int node = 1; node <= NPnt; ++node)
+                if (!has_double_couple || !isDoubleCouplePoint(dc_points, node))
+                    std::fprintf(w2f, "%d\n", node);
 
             cout << "   Generating points....";
-
-            for (int i = 0; i < pntx * pnty; i++)
-            {
-                filePoints += fscanf(rf, "%lf", &xx);
-                filePoints += fscanf(rf, "%lf", &yy);
-                filePoints += fscanf(rf, "%lf", &zz);
-
-                std::fprintf(w2f, "%lf %lf %lf\n", xx, yy, zz);
-
-                counter1++;
-                zznew = zz;
-                delz = (zmax - zz) / PzM1;
-                for (int j = 0; j < PzM1; j++)
-                {
-                    zznew = zznew + delz;
-                    std::fprintf(w2f, "%lf %lf %lf\n", xx, yy, zznew);
-                    counter1++;
-                }
-            }
-
-            if (filePoints != pntx * pnty * 3)
-            {
-                cout << "ERROR! Something is not right \n"
-                     << filePoints * 3 << " Vertices read \n"
-                     << pntx * pnty << " Vertices expected \n";
-                exit(111);
-            }
-            filePoints = 0;
+            if (!writeGmshNodes(rf, w2f, pntx * pnty, pntz, zmax, false,
+                                has_double_couple ? dc_points : NULL))
+                return 111;
 
             std::fclose(rf);
             std::fprintf(w2f, "$EndNodes\n");
@@ -513,10 +694,11 @@ int main(int argc, char *argv[])
             std::fprintf(w2f, "$Elements\n");
 
             // Calculate number of element blocks (6 surface blocks + 1 volume block)
-            int numElementBlocks = 7;
-            std::fprintf(w2f, "%d %d 1 %d\n", numElementBlocks, NTet + NTri, NTet + NTri);
+            const int numElementBlocks = 7 + point_elements;
+            const int element_count = NTet + NTri + point_elements;
+            std::fprintf(w2f, "%d %d 1 %d\n", numElementBlocks, element_count, element_count);
 
-            counter1 = 1;
+            int counter1 = 1;
 
             //---------------------------------X-MIN-PLANE (Surface 1 - "left")----------------------------------//
             int numTriXMin = 2 * PyM1 * PzM1;
@@ -669,6 +851,9 @@ int main(int argc, char *argv[])
                 }
             }
 
+            for (int i = 0; i < point_elements; ++i)
+                std::fprintf(w2f, "0 %d 15 1\n%d %lld\n", i + 1,
+                             counter1++, dc_points[i].node);
             std::fprintf(w2f, "$EndElements\n");
             cout << "Done\n";
         }
@@ -681,46 +866,18 @@ int main(int argc, char *argv[])
 //---- Header for msh2 -----
 //--------------------------------------//
 
-            std::fprintf(w2f, "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n%d\n",NPnt);
-
-            int counter1 = 1;
-
+            std::fprintf(w2f, "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n");
+            if (has_double_couple)
+            {
+                std::fprintf(w2f, "$PhysicalNames\n%d\n", point_elements);
+                for (int i = 0; i < point_elements; i++)
+                    std::fprintf(w2f, "0 %d \"%s\"\n", dc_first_tag + i, dc_names[i]);
+                std::fprintf(w2f, "$EndPhysicalNames\n");
+            }
+            std::fprintf(w2f, "$Nodes\n%d\n", NPnt);
             cout << "   Generating points....";
-
-            for(int i=0; i<pntx*pnty; i++)
-                {
-
-                    filePoints += fscanf(rf,"%lf",&xx);
-                    filePoints += fscanf(rf,"%lf",&yy);
-                    filePoints += fscanf(rf,"%lf",&zz); 
-
-                    std::fprintf(w2f, "%d %lf %lf %lf\n"
-                                    ,  counter1,xx,yy,zz
-                                );
-
-                    counter1++ ;
-                    zznew = zz ;
-                    delz= (zmax-zz)/PzM1;
-                    for(int j=0; j<PzM1; j++)
-                        {
-                            zznew  = zznew + delz ;
-                            std::fprintf(w2f, "%d %lf %lf %lf\n"
-                                            ,  counter1,xx,yy,zznew
-                                        );
-                            counter1++;
-
-                        }
-                }
-
-            if(filePoints != pntx*pnty*3 )
-            	{
-            		cout<<"ERROR! Something is not right \n"
-            		    << filePoints*3 << " Vertices read \n"
-            		    << pntx*pnty    << " Vertices expected \n";
-
-            		exit(111);
-            	}
-            filePoints = 0;
+            if (!writeGmshNodes(rf, w2f, pntx * pnty, pntz, zmax, true, NULL))
+                return 111;
 
             std::fclose(rf);
             std::fprintf(w2f, "$EndNodes\n");
@@ -731,9 +888,9 @@ int main(int argc, char *argv[])
 //-----------------------------------------------------------------------------------//
 
             cout << "   Generating Triangles...."  ;
-            std::fprintf(w2f, "$Elements\n%d\n",NTet+NTri);
+            std::fprintf(w2f, "$Elements\n%d\n", NTet + NTri + point_elements);
             
-            counter1=1;
+            int counter1 = 1;
 
 //---------------------------------X-MIN-PLANE----------------------------------//
             for(int i=0; i<PyM1;  i++)
@@ -917,6 +1074,11 @@ int main(int argc, char *argv[])
                         }
                 }
 
+            for (int i = 0; i < point_elements; ++i)
+            {
+                const int tag = dc_first_tag + i;
+                std::fprintf(w2f, "%d 15 2 %d %d %lld\n", counter1++, tag, i + 1, dc_points[i].node);
+            }
             std::fprintf(w2f, "$EndElements\n");
             cout  << "Done\n";
 
@@ -1195,6 +1357,11 @@ int main(int argc, char *argv[])
                  << " * ERROR: --mesh input is wrong only msh, msh4, or mesh is accepted   *\n"
                  << " *=============================================================*\n\n";
         }
+if (std::fclose(w2f) != 0)
+{
+    cerr << "Failed writing mesh output " << *outputfile << '\n';
+    return 1;
+}
 delete inputfile;
 delete outputfile;
 //-----------------------------------------------------------------------------------//

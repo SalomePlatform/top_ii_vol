@@ -17,10 +17,10 @@ all-local: topIIvol_DistMesher
 
 CXX = $(MPICXX)
 bin_PROGRAMS               = topIIvol_DistMesher
-topIIvol_DistMesher_SOURCES = topIIvol_DistMesher.cpp
+topIIvol_DistMesher_SOURCES = topIIvol_DistMesher.cpp ../lib/TopiiVolArcaneMesh.hpp ../lib/TopiiVolDoubleCouple.hpp
 
 
-topIIvol_DistMesher.o: topIIvol_DistMesher.cpp ./../lib/TopiiVolPartAlgo1D2D3D.hpp ./../lib/TopiiVolMeshAlgo1D2D3D.hpp ./../lib/LogoTopiiVolCpp.hpp
+topIIvol_DistMesher.o: topIIvol_DistMesher.cpp ../lib/TopiiVolArcaneMesh.hpp ../lib/TopiiVolDoubleCouple.hpp ./../lib/TopiiVolPartAlgo1D2D3D.hpp ./../lib/TopiiVolMeshAlgo1D2D3D.hpp ./../lib/LogoTopiiVolCpp.hpp
 	$(MPICXX) -c topIIvol_DistMesher.cpp -std=c++11
 
 #top-ii-vol-DistMesher: top-ii-vol-MPImesher.o
@@ -28,6 +28,7 @@ topIIvol_DistMesher.o: topIIvol_DistMesher.cpp ./../lib/TopiiVolPartAlgo1D2D3D.h
 #	@echo "" 
 
 check-local: topIIvol_DistMesher.o
+	$(SHELL) "$(top_srcdir)/test/check-msh.sh" arcane ./topIIvol_DistMesher
 	mpirun --oversubscribe -np $(NP) ./topIIvol_DistMesher --zpoints 50 --xpoints 32 --ypoints 29 --depth -1000 --out top-ii-vol-mesh  --in $(TEST_FILE)
 	mpirun --oversubscribe -np $(NP) ./topIIvol_DistMesher --zpoints 50 --xpoints 32 --ypoints 29 --depth -1000 --out top-ii-vol-mesh  --in $(TEST_FILE) --partition_x 1 --partition_y 4
 	mpirun --oversubscribe -np $(NP) ./topIIvol_DistMesher --zpoints 50 --xpoints 32 --ypoints 29 --depth -1000 --out top-ii-vol-mesh  --in $(TEST_FILE) --partition_x 4 --partition_y 1
