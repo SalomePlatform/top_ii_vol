@@ -135,8 +135,7 @@ topIIvol_Mesher ---xpoints 32 --ypoints 29 --zpoints 15 --depth -1000 \
 | `--out`     | `[string]` | Sting to provide the  output mesh file  `.mesh`      |
 | `--depth`   | `[int]`    | This is the depth of the mesh needed.                |
 | `--mesh`    | `[string]` | To specify the kind of mesh needed                   |
-
-
+| `--double-couple` | `[float(3)]` | Center of a double couple for `--mesh msh` or `--mesh msh4`. |
 
 ##### How to use topIIvol_ParMesher ?
 
@@ -272,8 +271,9 @@ mpirun -n 3 topIIvol_DistMesher  --zpoints 50 --xpoints 32 --ypoints 29 \
 > Use `--format arcane` to export MSH 4.1 partitions for ArcaneFEM. In this mode `--out` specifies an existing directory and defaults to the current directory. Each rank writes its own `CPU%05d.msh` file. The `msh4` and `msh41` formats write the same mesh data using the existing `<output-prefix>_<rank>.msh` filenames.
 >```bash
 >mkdir -p arcane-mesh
->mpirun -n 2 topIIvol_DistMesher --xpoints 5 --ypoints 6 --zpoints 4 \
+>mpirun -n 2 topIIvol_DistMesher --xpoints 5 --ypoints 6 --zpoints 215 \
 >  --depth -2 --partition_x 2 --partition_y 1 --partition_z 1 \
+>  --double-couple 3 3 -0.94 \
 >  --format arcane --in data/data5x6.xyz --out arcane-mesh
 >```
 
